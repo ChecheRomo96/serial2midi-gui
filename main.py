@@ -90,7 +90,7 @@ def serial_set_callback(serial, cb, on_exception):
     def worker():
         try:
             while not interrupt_event.is_set():
-                buf = serial.read(3)
+                buf = serial.read(1)
                 cb(buf)
         except Exception as e:
             on_exception(e)
@@ -105,6 +105,71 @@ def serial_set_callback(serial, cb, on_exception):
                 
     return stop
 
+class MidiStreamDecoder:
+    """Decode serial MIDI across reads, including running status and SysEx."""
+    def __init__(self):
+        self.running = None
+        self.status = None
+        self.data = []
+        self.needed = 0
+        self.sysex = None
+        self.discard_sysex = False
+
+    def feed(self, data):
+        messages = []
+        for byte in data:
+            if byte >= 0xF8:
+                if byte not in (0xF9, 0xFD):
+                    messages.append([byte])
+                continue
+            if byte & 0x80:
+                if self.sysex is not None or self.discard_sysex:
+                    if byte == 0xF7:
+                        if not self.discard_sysex:
+                            messages.append(self.sysex + [byte])
+                        self.sysex = None
+                        self.discard_sysex = False
+                        continue
+                    self.sysex = None
+                    self.discard_sysex = False
+                self.status = None
+                self.data = []
+                if byte >= 0xF0:
+                    self.running = None
+                if byte == 0xF0:
+                    self.sysex = [byte]
+                elif byte == 0xF6:
+                    messages.append([byte])
+                elif byte < 0xF0 or byte in (0xF1, 0xF2, 0xF3):
+                    self.status = byte
+                    if byte < 0xF0:
+                        self.running = byte
+                    self.needed = 1 if (byte & 0xF0) in (0xC0, 0xD0) or byte in (0xF1, 0xF3) else 2
+                continue
+            if self.discard_sysex:
+                continue
+            if self.sysex is not None:
+                if len(self.sysex) >= 65535:
+                    self.sysex = None
+                    self.discard_sysex = True
+                    warn("SysEx exceeds 65536 bytes; message discarded")
+                else:
+                    self.sysex.append(byte)
+                continue
+            if self.status is None:
+                if self.running is None:
+                    continue
+                self.status = self.running
+                self.needed = 1 if (self.running & 0xF0) in (0xC0, 0xD0) else 2
+                self.data = []
+            self.data.append(byte)
+            if len(self.data) == self.needed:
+                messages.append([self.status] + self.data)
+                self.status = None
+                self.data = []
+        return messages
+
+
 class Serial2Midi():
     def __init__(self, baud_rate, sleep_interval, device_path):
         self.name = MIDI_PORT_NAME
@@ -115,6 +180,7 @@ class Serial2Midi():
 
         self.should_stop = False
         self._trigger_interrupt = None
+        self.serial_decoder = MidiStreamDecoder()
         
 
     async def run(self):
@@ -126,6 +192,7 @@ class Serial2Midi():
 
         virtualMidiInput = rtmidi.MidiIn()
         safe_set_client_name(virtualMidiInput, self.name)
+        virtualMidiInput.ignore_types(sysex=False, timing=False, active_sense=False)
         virtualMidiInput.open_virtual_port(self.name)
         virtualMidiOutput = rtmidi.MidiOut()
         safe_set_client_name(virtualMidiOutput, self.name)
@@ -153,6 +220,7 @@ class Serial2Midi():
                 info("Opened device \"{}\" as \"{}\" with baud rate of {}".format(device_path, self.name, self.baud_rate))
                 found_device = True
 
+                self.serial_decoder = MidiStreamDecoder()
                 interrupt = threading.Event()
                 self._trigger_interrupt = lambda: interrupt.set()
 
@@ -192,19 +260,15 @@ class Serial2Midi():
         self.trigger_interrupt()
     
     def process_serial_input(self, buf, virtualMidiOutput):
-        len_buf = len(buf)
-        if len_buf == 3:
-            split = [buf[i] for i in range (0, len(buf))]
-            info(self.time_since_start(), "[MIDI <-]", hex(split[0]), hex(split[1]), hex(split[2]))
-            virtualMidiOutput.send_message(buf)
-        elif len_buf > 0:
-            warn("Buffer incomplete")
+        for message in self.serial_decoder.feed(buf):
+            info(self.time_since_start(), "[MIDI <-]", " ".join(f"{byte:02X}" for byte in message))
+            virtualMidiOutput.send_message(message)
 
     def process_serial_output(self, buf, serialMidi):
         try:
-            if buf is not None:
-                info(self.time_since_start(), "[MIDI ->]", hex(buf[0]), hex(buf[1]), hex(buf[2]))
-                serialMidi.write(buf)
+            if buf:
+                info(self.time_since_start(), "[MIDI ->]", " ".join(f"{byte:02X}" for byte in buf))
+                serialMidi.write(bytes(buf))
         except Exception as e:
             logException(e)
             self.trigger_interrupt()
